@@ -1,5 +1,5 @@
 * **Getting Started**
-  * [Home]Home
+  * [Home](Home)
   * [User Guide](user-guide)
   * [Keystore Guide](keystore-guide)
 

@@ -1,14 +1,25 @@
-## Documentation
-- [[Home]]
-- [[user-guide]]
-- [[algorithm-reference]]
-- [[security]]
-- [[keystore-guide]]
-- [[dbus-service]]
-- [[metadata-formats]]
+* **Getting Started**
+  * [Home](../../README.md)
+  * [User Guide](user-guide.md)
+  * [Keystore Guide](keystore-guide.md)
 
-## Development
-- [[development-setup]]
-- [[dependency-management]]
-- [[VERSION]]
-- [[TODO]]
+* **Technical Deep Dive**
+  * [Architecture & KDF Chain](architecture.md)
+  * [Algorithm Reference](algorithm-reference.md)
+  * [Metadata Formats](metadata-formats.md)
+  * [D-Bus Service](dbus-service.md)
+  * [Portable Media Design](PORTABLE_MEDIA_DESIGN.md)
+
+* **Security & Compliance**
+  * [Security Policy](security.md)
+  * [Crypto Security Analysis](crypto_tool_security_analysis.md)
+
+* **Development**
+  * [Development Setup](development-setup.md)
+  * [Dependency Management](dependency-management.md)
+  * [Version Pinning Policy](VERSION_PINNING_POLICY.md)
+  * [TODO List](TODO.md)
+
+* **Project Info**
+  * [Version History](VERSION.md)
+  * [Future Features](FUTURE_FEATURES.md)

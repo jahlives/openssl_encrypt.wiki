@@ -2,11 +2,19 @@
 
 A Python-based file encryption tool with modern ciphers, post-quantum algorithms, and defense-in-depth key derivation.
 
+> **Looking for the stable release?** The latest stable version is [v1.3.6](https://github.com/jahlives/openssl_encrypt/tree/releases/1.3.x) on the releases/1.3.x branch.
+
 ## History
 
-The project is historically named `openssl-encrypt` because it once was a Python script wrapper around OpenSSL. That approach stopped working with recent Python versions, so I did a complete rewrite in pure Python using modern ciphers and hashes. The project name is a “homage” to its ---
+The project is historically named `openssl-encrypt` because it once was a Python script wrapper around OpenSSL. That approach stopped working with recent Python versions, so I did a complete rewrite in pure Python using modern ciphers and hashes. The project name is a “homage” to its roots
 
 ---
+## Installation
+
+To install follow the [guide](https://github.com/jahlives/openssl_encrypt/wiki/INSTALLATION)
+
+---
+
 ## Ethical Commitment & Usage Restrictions
 
 This project is committed to the protection of human rights and the prevention of mass surveillance. To reflect these values, it is licensed under the **Hippocratic License 2.1**.
@@ -43,70 +51,299 @@ For deep-dives into the cryptographic design and security policies of this proje
 * **Metadata Integrity**: Cryptographic binding of headers to prevent tampering (on AEAD-supported ciphers).
 * **Hardware-Resistant KDF**: Sequential Argon2id and RandomX hashing to neutralize ASIC/GPU brute-force clusters.
 ---
-## Current Release: v1.3.6 - Independent XOR & Parallel Processing
+## 🚧 v1.4.0 Beta Series - Under Active Development
 
-**Version 1.3.6** is the latest stable release in the v1.3.x series, delivering advanced cryptographic features and performance optimizations:
+**Current Beta:** v1.4.0b10 | **Status:** Pre-release testing | **Target:** Stable v1.4.0 release
 
-**What's New:**
-- **Format Version 9: Independent XOR Key Derivation (Massey)**: New `--independent-xor` flag enables Massey's Independent XOR composition providing "strongest component" security guarantee - key remains secure even if all algorithms except the strongest are broken
+> ⚠️ **BETA SOFTWARE**: This is pre-release software under active development. While extensively tested (1573+ tests passing), it should be used with caution in production environments. Backward compatibility with v1.3.x is maintained, but the v1.4.0 API and features may change before stable release.
+
+**What's New in v1.4.0b10:**
+- **Format Version 11: Independent XOR Key Derivation (Massey)**: New `--independent-xor` flag enables Massey's Independent XOR composition providing "strongest component" security guarantee - key remains secure even if all algorithms except the strongest are broken
 - **Parallel KDF Processing**: Optional `--parallel-kdf` flag for ~2.7x performance improvement (8.5s → 3.1s with 8 algorithms on 8-core CPU) using multiprocessing for true CPU parallelism
 - **Worker Control**: `--kdf-workers N` flag to specify parallel worker count (default: auto-detect based on CPU cores)
-- **Enhanced Security Guarantee**: Independent XOR provides maximum cryptographic assurance against future algorithm breaks, distinct from v8 sequential XOR's anti-parallelization approach
-- **Cross-Branch Compatibility**: v9 format compatible with v11 format in the 1.4.x branch for seamless migration
+- **Enhanced Security Guarantee**: Independent XOR provides maximum cryptographic assurance against future algorithm breaks, distinct from v10 sequential XOR's anti-parallelization approach
+- **Cross-Branch Compatibility**: v11 format compatible with v9 format in the 1.3.x branch for seamless migration
+- **Test Coverage**: 1573 tests passing (up from 1535) including 18 new tests for v11 and parallel processing
 
-**Backward Compatibility:** Fully maintained - v1.3.6 can encrypt/decrypt files from all previous versions (v1.3.0-v1.3.5). Files encrypted with v9 Independent XOR format require v1.3.6+ to decrypt.
+**Recent Beta Releases:**
+- **v1.4.0b10** (Current) - Format Version 11: Independent XOR & Parallel Processing
+- **v1.4.0b9** - Test infrastructure improvements, Threefish cipher support, cross-version compatibility fixes
+- **v1.4.0b8** - Critical security fix: Format Version 9 with secure chained salt derivation
+- See [version.py.template](openssl_encrypt/version.py.template) for complete beta history
 
-**Security Note:** v1.3.4 (included in v1.3.6) resolved a critical CVSSv3 8.1 HIGH vulnerability (CWE-330) in multi-round KDF salt derivation. Users on v1.3.3 or earlier should upgrade to v1.3.6 for security, performance, and advanced cryptographic features.
+### 🚨 CRITICAL SECURITY FIX - Format Version 9 (Beta)
 
-See [CHANGELOG.md](CHANGELOG.md) for full version history.
+**SECURITY ADVISORY 2026-01** - The v1.4.0 beta series includes a critical security fix for multi-round KDF configurations (implemented in v1.4.0b8, validated in v1.4.0b9).
+
+**Vulnerability**: Format versions ≤8 used predictable salt derivation that allowed attackers to precompute all round salts from plaintext metadata, enabling optimized rainbow table attacks against multi-round KDF configurations (CVSSv3 Score: 8.1 - High).
+
+**Fix**: Format Version 9 implements secure chained salt derivation where each round uses the previous round's output as salt, forcing sequential computation and preventing precomputation attacks.
+
+**Action Required**:
+- ✅ **New encryptions automatically use v9** (secure)
+- ⚠️ **Re-encrypt ALL files encrypted with format version < v9 OR code version < 1.4.0**
+- ✅ **Backward compatible** - v8 and below files can still be decrypted
+
+**Affected**: All files encrypted with metadata format versions v3-v8 or openssl_encrypt versions < 1.4.0, especially files with multi-round KDF (rounds > 1) or weak/medium passwords.
+
+See [docs/security.md](openssl_encrypt/docs/security.md) and [docs/metadata-formats.md](openssl_encrypt/docs/metadata-formats.md) for complete details.
 
 ---
-## What's New in v1.3.0
 
-   Version 1.3.0 delivers security fixes and enterprise-grade hardware security:
+### Format Version 9: Secure Chained Salt Derivation
 
-  **SECURITY FIX: AEAD Additional Authenticated Data (AAD) Implementation**
+**Critical security fix** addressing CVE-2026-01 vulnerability in multi-round KDF implementations.
 
-  - **Fixed documentation discrepancy**: AEAD algorithms (AES-GCM, ChaCha20-Poly1305, etc.) were passing `None` for the AAD parameter despite documentation claiming metadata was cryptographically bound
-  - **Actual impact**: Limited - metadata tampering would fail decryption regardless due to key derivation chain dependency. Without AAD, detection only occurred after both expensive KDF operations and decryption attempts
-  - **Resolution**: Proper AAD implementation now binds metadata to ciphertext, enabling detection of tampering through authentication failure
-  - **Limitation**: AAD does not prevent DoS attacks - metadata parsing and KDF chain execution (the expensive operations) occur before AAD validation during decryption. An attacker with write access can still modify the `rounds` parameter to trigger resource exhaustion
-  - **Affects**: AES-GCM, AES-GCM-SIV, AES-SIV, AES-OCB3, ChaCha20-Poly1305, XChaCha20-Poly1305, and all PQC hybrid variants (24 algorithms total)
+- **Security Impact**: Prevents precomputation attacks on multi-round KDF configurations
+- **Implementation**: Chained salt derivation using previous round's output as next round's salt
+- **Backward Compatible**: v8 and below files decrypt correctly with automatic format detection
+- **Affected Components**: All multi-round KDF/hash functions (Argon2, PBKDF2, Scrypt, Balloon, HKDF, BLAKE3, BLAKE2b, SHAKE-256)
+- **Mitigation**: Automatic upgrade for new encryptions; **re-encryption recommended for ALL files with format version < v9 or encrypted with code version < 1.4.0**
+- **Format Versions v3-v8**: Deprecated immediately (read-only support maintained)
 
-  **Key Point**: This fixes an implementation gap where documented behavior didn't match actual behavior. The encryption itself was never vulnerable - the metadata is cryptographically bound through the key derivation chain, ensuring any tampering causes decryption failure. AAD provides better integrity guarantees but cannot prevent DoS via metadata manipulation since the expensive KDF chain executes before AAD validation.
+**Technical Details**:
+```python
+# VULNERABLE (v8): Predictable salt derivation
+round_salt = SHA256(base_salt + str(round_num)).digest()[:16]
 
-  ### Hardware Security Module (HSM) Support
+# SECURE (v9): Chained salt derivation
+round_salt = previous_round_output[:16]
+```
 
-  - **YubiKey HSM Plugin**: Native support for YubiKey 5 series hardware security modules
-  - **PKCS#11 Integration**: Generic HSM support via PKCS#11 interface for enterprise HSMs
-  - **Pepper Protection**: Cryptographic peppers stored in tamper-resistant hardware with PIN protection
-  - **Plugin Architecture**: Extensible system for additional HSM vendors (Nitrokey, SoftHSM, etc.)
-  - **Metadata Format v6**: Enhanced metadata structure with HSM validation and auto-detection
+**References**:
+- Security Advisory: [docs/security.md](openssl_encrypt/docs/security.md#advisory-2026-01)
+- Technical Specification: [docs/metadata-formats.md](openssl_encrypt/docs/metadata-formats.md#version-9-specification)
+- Test Coverage: `openssl_encrypt/unittests/test_salt_derivation_versions.py`
 
-  ### Testing & Quality Assurance
+---
 
-  - Comprehensive test suite (`crypt test`) with fuzzing, side-channel analysis, and benchmarking
-  - 960+ tests passing with 8.8/10 security score (independent review)
-  - Zero vulnerable dependencies
+### Beta Testing & Feedback
 
-  ### Security Hardening
+v1.4.0 is currently in beta testing. We welcome feedback and bug reports:
 
-  - O_NOFOLLOW symlink attack prevention in D-Bus service
-  - Audit logging and debug mode warnings
-  - Enhanced validation and tamper detection
+- **Test Suite:** 1535 tests passing, 0 failures
+- **Security Audit:** Format Version 9 validated across all KDF algorithms (PBKDF2, Argon2, Scrypt, Balloon)
+- **Backward Compatibility:** Fully compatible with v1.3.x encrypted files
+- **Forward Compatibility:** v1.3.5 files compatible with v1.4.x
 
-  ### Advanced Features
+**Report Issues:**
+- GitLab: https://gitlab.rm-rf.ch/world/openssl_encrypt/-/issues
+- GitHub: https://github.com/jahlives/openssl_encrypt/issues
 
-  - Steganography support for covert data transport
-  - Enhanced plugin system with process isolation
-  - Improved RandomX KDF performance
-  - Dual encryption support for PQC keys (keystore + file password)
+---
 
-  ### Backward Compatibility
+### Cascade Encryption (Multi-Layer Defense)
 
-  - Fully compatible with v3, v4, and v5 encrypted files
-  - Automatic format detection and migration
-  - **Warning**: Files encrypted with v1.3.0 AEAD algorithms cannot be decrypted by older versions (forward-breaking due to security fix)
+Sequential encryption using multiple cipher algorithms with chained HKDF key derivation.
+
+- Attacker must break all ciphers to decrypt data
+- Minimum 2 ciphers required, supports unlimited cascade depth
+- Each layer adds entropy to the next layer's key derivation
+- CLI support: `--cascade "aes-256-gcm,chacha20-poly1305,xcha-poly1305"`
+- Automatic cipher diversity validation
+- New metadata format V8
+
+**Example:**
+```bash
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --cascade "aes-256-gcm,chacha20-poly1305,xcha-poly1305"
+```
+
+### Threefish Post-Quantum Ciphers
+
+Rust-based implementation of Threefish AEAD ciphers with memory-hard construction resistant to quantum attacks.
+
+- Threefish-512: 256-bit post-quantum security level
+- Threefish-1024: 512-bit post-quantum security level
+- Native AEAD mode with embedded nonce
+- Maturin-based Rust/Python integration
+
+### Post-Quantum Keyserver
+
+FastAPI-based keyserver for public key distribution with PostgreSQL backend.
+
+- ML-DSA signature verification for uploaded keys
+- Public key upload, search, and revocation endpoints
+- Bearer token authentication, rate limiting, CORS protection
+- Docker deployment with liboqs 0.12.0
+- Available at: https://keyserver.rm-rf.ch
+
+### Privacy-Preserving Telemetry
+
+Opt-in anonymous telemetry infrastructure with user consent and data minimization.
+
+- Anonymous client identifiers
+- Configurable data collection scopes
+- PostgreSQL backend with FastAPI REST API
+- Docker deployment with automated migrations
+- Available at: https://telemetry.rm-rf.ch
+
+### Pepper Storage Plugin
+
+Client plugin for secure pepper storage with password hardening and mTLS authentication.
+
+- Client-side encrypted pepper storage (server never sees plaintext)
+- TOTP 2FA with QR code generation for destructive operations
+- Deadman switch with configurable check-in intervals and grace periods
+- Panic wipe for emergency pepper deletion (all or single pepper)
+- mTLS authentication with self-signed CA (client certificates required)
+- Profile management with access tracking
+- OPT-IN by default (disabled until explicitly enabled)
+- Configuration: `~/.openssl_encrypt/plugins/pepper.json`
+
+### Integrity Verification Plugin
+
+Client plugin for encrypted file metadata hash verification with mTLS authentication.
+
+- Store SHA-256 hashes of encrypted file metadata on remote server
+- Verify file integrity before decryption (detect tampering)
+- Batch verification support (up to 100 files per request)
+- Tamper detection with comprehensive audit logging
+- mTLS authentication with self-signed CA (client certificates required)
+- Profile management and verification statistics
+- OPT-IN by default (disabled until explicitly enabled)
+- Configuration: `~/.openssl_encrypt/plugins/integrity.json`
+
+### Identity-Based Asymmetric Encryption
+
+Enhanced asymmetric key handling with improved format and HSM integration.
+
+- Updated asymmetric encryption format (Format V7)
+- KEM-based password wrapping using ML-KEM for post-quantum security
+- Identity management system for recipient-based encryption
+- Seamless integration with HSM-protected identities
+- Skip interactive prompts in non-TTY environments
+
+### Algorithm Registry System
+
+Centralized cryptographic algorithm registration and validation framework.
+
+- Cipher Registry: 12+ symmetric encryption algorithms
+- Hash Registry: 15+ cryptographic hash functions
+- KDF Registry: 8 key derivation functions
+- KEM Registry: 9 Key Encapsulation Mechanisms (Kyber, ML-KEM, HQC)
+- Signature Registry: 15 post-quantum signature algorithms
+- CLI command: `crypt list-algorithms`
+- Security level indicators and validation
+
+### HSM Integration Improvements
+
+- CLI arguments for HSM-protected identity creation: `--hsm`, `--hsm-slot`, `--hsm-pin`
+- HSM_ONLY identities skip password prompts during encryption/decryption
+- Automatic HSM identity detection with `--with-key`
+- Save/load HSM identities without password requirements
+
+### Security Enhancements
+
+- SecureBytes implementation across all cryptographic registries (KDF, Cipher, Signature, KEM)
+- Automatic zeroing of sensitive data after use
+- Thread-safe secure memory operations
+- SECURITY.md policy added to all 20 branches with vulnerability reporting guidelines
+- PGP key: C8E4 C58E 83AB B314 74C0 E108 0271 3C63 792B 8986
+- 48-hour initial response commitment for security issues
+
+### Performance & Testing
+
+- Modularized test suite with domain-specific organization
+- Parallel test execution with high-CPU runner tags
+- Optimized KDF parameters for faster CI/CD
+- Test duration diagnostics
+
+### Infrastructure
+
+- Rust extension integration via Maturin build system
+- Docker multi-stage builds with liboqs 0.12.0
+- Enhanced Flatpak build with Threefish wheel handling
+- CI/CD pipeline improvements
+
+### Unified Server Architecture
+
+Modular FastAPI server with dual authentication system supporting both public and private modules.
+
+**Public Modules (JWT Authentication):**
+- Keyserver: Post-quantum public key distribution
+- Telemetry: Privacy-preserving usage statistics
+
+**Private Modules (mTLS Authentication with Self-Signed CA):**
+- **Pepper Module**: Secure pepper storage for password hardening
+  - Client-side encrypted pepper storage (20 endpoints)
+  - TOTP 2FA with QR code generation
+  - Deadman switch with configurable check-in intervals
+  - Panic wipe for emergency pepper deletion
+  - Auto-registration on first mTLS connection
+  - Database: 5 tables (clients, peppers, deadman, panic log, TOTP backup codes)
+
+- **Integrity Module**: Encrypted file metadata hash verification
+  - SHA-256 hash storage for encrypted file metadata (12 endpoints)
+  - Integrity violation detection with audit logging
+  - Batch verification support (up to 100 files)
+  - Statistics tracking (success rate, verification counts)
+  - Auto-registration on first mTLS connection
+  - Database: 3 tables (clients, hashes, verification log)
+
+**Security Features:**
+- Self-signed CA requirement (public CAs rejected)
+- Certificate fingerprint authentication (SHA-256)
+- Trusted proxy IP validation
+- Comprehensive audit logging
+- Automated certificate management scripts
+
+**Deployment:**
+- Docker Compose with PostgreSQL backend
+- Nginx reverse proxy support (recommended)
+- Direct mTLS mode available
+- Helper scripts: `setup_ca.sh`, `create_client_cert.sh`
+- Full documentation: `openssl_encrypt_server/docs/MTLS_SETUP.md`
+
+### Flutter GUI Enhancements
+
+Complete overhaul of the desktop GUI with advanced cryptographic features and improved user experience.
+
+**Cascade Encryption UI:**
+- Multi-cipher selection interface with diversity validation
+- Sub-group organization for algorithm categories
+- Visual chain preview showing encryption layers
+- Integrated into File Crypto, Text Crypto, and Batch Operations tabs
+
+**Asymmetric Encryption UI:**
+- Identity Management screen with create/import/export functionality
+- Recipient selection for multi-recipient encryption
+- HSM integration (YubiKey Challenge-Response, FIDO2/WebAuthn)
+- Real-time YubiKey touch prompt display
+- ML-KEM/ML-DSA key pair generation and management
+
+**Network Plugin Configuration:**
+- Remote Pepper Plugin settings with mTLS certificate management
+- Integrity Plugin configuration with verification options
+- Keyserver Plugin setup with bearer token authentication
+- Visual feedback for plugin status and connectivity
+
+**Algorithm Enhancements:**
+- Enhanced algorithm picker with grouped display (Classical Symmetric, Post-Quantum, AEAD)
+- PQC algorithms displayed in Information Tab
+- Support for Threefish-512 and Threefish-1024 ciphers
+- Format version 7 and 8 support in metadata viewer
+
+**User Experience:**
+- Steganography configuration panel in encryption tab
+- Force password option for workflow automation
+- Default input type set to file mode
+- Improved status messages and error handling
+- Progress indicators for long-running operations
+
+**Flatpak Distribution:**
+- Complete CI/CD pipeline with automated builds
+- Incremental caching for faster compilation
+- OSTree repository integration
+- Available on Flathub (pending approval)
+
+### Backward Compatibility
+
+- Compatible with v3, v4, v5, v6, v7, and v8 encrypted files
+- Automatic format detection and migration
+- V3-V8 metadata formats deprecated due to security vulnerability (read-only support maintained)
+- V9 metadata format (current) with secure chained salt derivation
+- **Re-encryption strongly recommended for ALL files with format version < v9 or encrypted with code version < 1.4.0**
 ---
 ## Known Issues
 ### HQC Support in v1.2.x

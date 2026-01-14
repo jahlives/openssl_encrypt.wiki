@@ -1,6 +1,5 @@
 * **Getting Started**
-  * [Home](../../README)
-  * [Installation](INSTALLATION)
+  * [Home](Home)
   * [User Guide](user-guide)
   * [Keystore Guide](keystore-guide)
 

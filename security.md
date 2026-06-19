@@ -1,180 +1,75 @@
 # Security Policy
 
-## 1. Security Philosophy
-`openssl_encrypt` is designed with a **Defense in Depth** approach. Our security model doesn't just focus on data confidentiality but emphasizes **Metadata Integrity** and **Quantum Resistance**.
+`openssl_encrypt` is designed with a **Defense in Depth** approach. This file is
+the single source of truth for the project's security policy — supported
+versions, source-code integrity, cryptographic standards, vulnerability
+reporting, and advisories. It lives at the repository root (GitHub Security tab)
+and is mirrored to the project wiki by the docs-sync jobs.
 
-We believe in transparency; therefore, our cryptographic choices are documented to allow for public audit and verification.
+## Security Philosophy
 
----
+Our security model doesn't just focus on data confidentiality but emphasizes
+**Metadata Integrity** and **Quantum Resistance**. We believe in transparency;
+our cryptographic choices are documented to allow public audit and verification.
 
-## 2. Security Advisories
+## Supported Versions
 
-### 🚨 ADVISORY 2026-01: Multi-Round KDF Salt Derivation Vulnerability (CRITICAL)
+We take security seriously and provide security updates for the following versions:
 
-**Published**: January 7, 2026
-**Severity**: **CRITICAL**
-**CVSSv3 Score**: 8.1 (High)
-**Affected Versions**: All versions prior to v1.4.1 using multi-round KDF configurations
-**Fixed In**: v1.4.1 (Format Version 9)
+| Version | Supported          | End of Life    |
+| ------- | ------------------ | -------------- |
+| 1.4.x   | :white_check_mark: | TBD            |
+| 1.3.x   | :white_check_mark: | TBD            |
+| 1.2.x   | :x:                | December 2025  |
+| < 1.2   | :x:                | -              |
 
-#### Summary
+**Note:** We provide extended security support for both the current major version (1.4.x) and the previous major version (1.3.x). End of life dates will be announced well in advance.
 
-A critical security vulnerability was discovered in the multi-round KDF (Key Derivation Function) salt derivation implementation used in format versions 8 and below. The vulnerability allows attackers to precompute all round salts from the base salt stored in plaintext metadata, significantly reducing the effective security of multi-round KDF configurations.
+## Source-Code Integrity Verification
 
-#### Vulnerability Details
+Core cryptographic/security source files are covered by a PGP-signed integrity
+manifest so tampering can be detected. The manifest is signed by a **dedicated
+source-integrity key** (separate from the vulnerability-reporting key below):
 
-**CWE Classification**: CWE-330 (Use of Insufficiently Random Values)
+- **Source-integrity signing key fingerprint:** `D269D6A5 D6D7CE52 CE1FC71D C2DF2905 9ED65043`
+- Key type: Ed25519 (sign-only)
 
-**Attack Vector**: In format versions ≤8, round salts for multi-round KDFs were derived predictably:
-
-```python
-# VULNERABLE (v8 and below)
-round_salt = SHA256(base_salt + str(round_number).encode()).digest()[:16]
-```
-
-Since `base_salt` is stored in plaintext metadata, attackers can:
-1. Extract `base_salt` from the encrypted file
-2. Precompute all round salts for each round
-3. Build optimized rainbow tables for each round independently
-4. Parallelize password cracking across all rounds
-
-**Impact**:
-- Multi-round KDF configurations provide **significantly reduced security** compared to intended design
-- Attackers can precompute round-specific rainbow tables
-- Parallel attacks possible across all rounds
-- Effective security does **not** increase with additional rounds as intended
-
-#### Technical Analysis
-
-**Affected Components**:
-- Argon2 (Argon2id, Argon2i, Argon2d) multi-round configurations
-- PBKDF2 multi-round configurations
-- Scrypt multi-round configurations
-- Balloon hashing multi-round configurations
-- HKDF multi-round configurations
-- BLAKE3, BLAKE2b, SHAKE-256 multi-round hashing
-
-**Exploitation Requirements**:
-- Access to encrypted file (to extract base_salt from metadata)
-- Multi-round KDF configuration (rounds > 1)
-- Offline attack scenario
-
-**Exploitation Complexity**: LOW
-- No special tools required
-- Standard cryptanalysis techniques
-- Can be automated
-
-#### Security Fix (Format Version 9)
-
-Version 9 introduces **secure chained salt derivation**:
-
-```python
-# SECURE (v9)
-if round_num == 0:
-    round_salt = base_salt
-else:
-    round_salt = previous_output[:16]  # Use previous round's output
-```
-
-**Security Properties**:
-- ✅ **Sequential Dependency**: Each round depends on previous output
-- ✅ **Precomputation Impossible**: Cannot compute round N salt without computing rounds 0 through N-1
-- ✅ **Parallel Attack Prevention**: Forces sequential computation for each password guess
-- ✅ **Increased Work Factor**: Effective security multiplies by number of rounds
-
-#### Affected Users
-
-**HIGH RISK** - Immediate action recommended:
-- Files encrypted with multi-round KDF configurations (rounds > 1)
-- Files containing sensitive data
-- Files with weak or medium-strength passwords
-- Files stored in publicly accessible locations
-
-**MEDIUM RISK** - Re-encryption recommended when convenient:
-- Files with strong passwords (>20 characters, high entropy)
-- Files with additional encryption layers
-- Files in secure storage
-
-**LOW RISK** - Minimal concern:
-- Files with single-round KDF (rounds = 1) - vulnerability does not apply
-- Files already using strong security practices
-
-#### Mitigation
-
-**Immediate Actions** (Required):
-1. **Upgrade** to openssl_encrypt v1.4.1 or later
-2. **Re-encrypt** sensitive files to use format version 9:
-   ```bash
-   # Decrypt old file
-   python -m openssl_encrypt.crypt decrypt -i sensitive.enc -o temp.txt
-
-   # Re-encrypt with v9 (automatic)
-   python -m openssl_encrypt.crypt encrypt -i temp.txt -o sensitive.enc
-
-   # Securely delete temporary file
-   shred -u temp.txt
-   ```
-3. **Verify** format version:
-   ```bash
-   python -m openssl_encrypt.crypt info -i sensitive.enc | grep format_version
-   # Should show: "format_version": 9
-   ```
-
-**Long-Term Actions** (Recommended):
-- Audit all encrypted files for format version
-- Prioritize re-encryption of files with multi-round KDF configurations
-- Update documentation and procedures to use v1.4.1+
-- Consider password rotation for affected files
-
-#### Backward Compatibility
-
-- ✅ Files encrypted with v8 and below can still be decrypted
-- ✅ No data loss or breaking changes
-- ✅ Automatic format detection during decryption
-- ⚠️ v8 write support disabled (encryption only creates v9 files)
-- ⚠️ Deprecation warning issued when decrypting v8 files
-
-#### Detection
-
-Check if your files are affected:
+This fingerprint is published here as an **out-of-band reference**. To verify the
+source independently, confirm this fingerprint through a channel other than the
+repository, then follow `docs/SOURCE_INTEGRITY.md`:
 
 ```bash
-# Check format version of encrypted file
-python -m openssl_encrypt.crypt info -i yourfile.enc
-
-# If format_version <= 8 AND you use multi-round KDF:
-# - Check for "rounds" > 1 in metadata
-# - Re-encrypt to v9 immediately
+gpg --verify openssl_encrypt/integrity/manifest.json.asc \
+             openssl_encrypt/integrity/manifest.json
 ```
 
-#### Timeline
+> The built-in `openssl-encrypt verify-integrity` command is a convenience tripwire,
+> not cryptographic proof — the verifier ships in the same package it checks. Only
+> manual `gpg` verification against an out-of-band fingerprint is authoritative.
+>
+> **Note:** the source-integrity signing key has been rotated from the development
+> bootstrap key to the production key generated on a trusted machine (fingerprint
+> above); confirm it out-of-band before trusting any verification result.
+>
+> **Production signing-key fingerprint** — confirm this through an independent channel
+> (this repo, the GitLab project page, the maintainer's web-of-trust) before trusting
+> any verification result:
+>
+> ```
+> D269D6A5D6D7CE52CE1FC71DC2DF29059ED65043
+> ```
 
-- **December 2025**: Vulnerability discovered during internal security audit
-- **January 7, 2026**: Fix released in v1.4.1 (Format Version 9)
-- **January 7, 2026**: Public advisory published
-- **Responsible Disclosure**: No third-party disclosure prior to fix
+## Cryptographic Standards & AEAD
 
-#### References
+A core requirement of this tool is the cryptographic binding of file metadata
+(the JSON header) to the encrypted payload, achieved through **Authenticated
+Encryption with Associated Data (AEAD)**.
 
-- [Format Version 9 Specification](metadata-formats.md#version-9-specification)
-- [Migration Guide](metadata-formats.md#migration-guide)
-- [Security Analysis](metadata-formats.md#security-analysis)
+### Metadata Binding (AAD)
 
-#### Credits
+**AEAD algorithms (full AAD binding)** — the Base64-encoded metadata header is
+cryptographically bound to the ciphertext via Associated Data:
 
-Discovered by the openssl_encrypt development team during routine security audit.
-
----
-
-## 3. Cryptographic Standards & AEAD
-A core requirement of this tool is the cryptographic binding of file metadata (the JSON header) to the encrypted payload. This is achieved through **Authenticated Encryption with Associated Data (AEAD)**.
-
-### 3.1 Metadata Binding (AAD)
-
-#### AEAD Algorithms (Full AAD Binding)
-The following ciphers implement true AEAD, where the Base64-encoded metadata header is cryptographically bound to the ciphertext via Associated Data (AAD):
-
-**Pure AEAD Algorithms:**
 * **AES-256-GCM**: Standard hardware-accelerated AEAD with AAD binding
 * **ChaCha20-Poly1305**: Software-efficient AEAD with AAD binding
 * **XChaCha20-Poly1305**: Extended-nonce AEAD with AAD binding
@@ -182,62 +77,163 @@ The following ciphers implement true AEAD, where the Base64-encoded metadata hea
 * **AES-GCM-SIV**: Misuse-resistant AEAD with AAD binding
 * **AES-OCB3**: OCB mode AEAD with AAD binding
 
-**Post-Quantum Hybrid Algorithms (18 total):**
-All PQC hybrid algorithms use AEAD ciphers for their symmetric encryption layer:
-* **ML-KEM** variants (512, 768, 1024, with AES-GCM or ChaCha20-Poly1305)
-* **HQC** variants (128, 192, 256)
-* **MAYO** variants (1, 3, 5)
-* **CROSS** variants (128, 192, 256)
-* **Kyber** variants (512, 768, 1024) - deprecated
+**Post-Quantum hybrid algorithms** use AEAD ciphers for their symmetric layer:
+ML-KEM (512/768/1024, with AES-GCM or ChaCha20-Poly1305), HQC (128/192/256),
+MAYO (1/3/5), CROSS (128/192/256), and Kyber (512/768/1024, deprecated naming).
+For these: metadata is created before encryption and passed as AAD; any
+modification causes authentication failure, and no redundant `encrypted_hash` is
+stored.
 
-For these algorithms:
-- Metadata is created BEFORE encryption
-- Metadata is passed as AAD to the cipher
-- Any modification to metadata causes authentication failure
-- No `encrypted_hash` is stored (redundant with AAD protection)
+**Non-AEAD algorithms (hash-based verification):** Fernet (internal HMAC, no AAD
+per spec) and Camellia (HMAC-SHA256). For these, `encrypted_hash` is stored in
+metadata and verified by hash comparison rather than AAD.
 
-#### Non-AEAD Algorithms (Hash-Based Verification)
-The following algorithms use hash-based integrity verification:
+> **Note on Fernet:** Fernet is included for compatibility with the Python
+> `cryptography` ecosystem. Payload integrity is guaranteed, but the metadata
+> header is not bound to the token via AAD; hash-based verification is used.
 
-* **Fernet**: Uses internal HMAC (no AAD support per specification)
-* **Camellia**: Uses HMAC-SHA256 for authentication
+## Post-Quantum Cryptography (PQC)
 
-For these algorithms:
-- Metadata is created AFTER encryption
-- `encrypted_hash` is included in metadata
-- Verification via hash comparison (not AAD)
+To protect against Cryptographically Relevant Quantum Computers (CRQC), the tool
+uses a hybrid KEM (Key Encapsulation Mechanism) layer.
 
-### 3.2 Note on Fernet
-Fernet is included for compatibility with the Python `cryptography` ecosystem.
-* **Limitation:** The Fernet specification does not natively support Associated Data (AAD).
-* **Security Bound:** While the payload integrity is guaranteed, the metadata header is not cryptographically bound to the Fernet token via AAD. Hash-based verification is used instead.
+* **Supported algorithms:** ML-KEM, HQC, CROSS, and MAYO.
+* **Mechanism:** the PQC secret is fused with a hardened KDF output
+  (Argon2id / RandomX) to derive the final session key.
 
----
+## Anti-Oracle Policy
 
-## 4. Post-Quantum Cryptography (PQC)
-To protect against the future threat of Cryptographically Relevant Quantum Computers (CRQC), this tool utilizes a hybrid KEM (Key Encapsulation Mechanism) layer.
-* **Supported Algorithms:** HQC, CROSS, and MAYO.
-* **Mechanism:** The PQC secret is fused with a hardened KDF output (Argon2id/RandomX) to derive the final session key.
+To mitigate side-channel and padding-oracle attacks, `openssl_encrypt`
+implements a strict **generic error policy**:
 
----
+* Any failure (KDF mismatch, header corruption, or tag-verification failure)
+  returns an identical `Decryption Failed` error.
+* We do not provide granular error messages that could leak information about
+  the internal state of the cryptographic stack.
 
-## 5. Reporting a Vulnerability
-We welcome security researchers and users to report any potential vulnerabilities. To protect our users, we ask you to follow a responsible disclosure process.
+## Reporting a Vulnerability
 
-### How to report:
-1.  **Do not open a public issue.**
-2.  Please use the **[GitHub Security Advisory](https://github.com/jahlives/openssl_encrypt/security/advisories/new)** feature to report vulnerabilities privately.
-3.  Include a detailed description, steps to reproduce, and a Proof of Concept (PoC) if possible.
+We appreciate responsible disclosure of security vulnerabilities. **Do not open a
+public GitHub issue for a security report.**
 
-### What to report:
+### How to Report
+
+**Preferred Method:** Use GitHub's private security advisory feature
+- Go to the repository's **Security** tab → **"Report a vulnerability"**
+- Or open one directly: <https://github.com/jahlives/openssl_encrypt/security/advisories/new>
+
+**Alternative Method:** Send an encrypted email
+- Email: **tobster@brain-force.ch**
+- **Strongly recommended:** use PGP encryption for sensitive details
+- PGP Key Fingerprint: `C8E4 C58E 83AB B314 74C0  E108 0271 3C63 792B 8986`
+- Key Type: RSA 4096-bit (expires 2029-09-08)
+- Download from `keys.openpgp.org` or `gpg --recv-keys C8E4C58E83ABB31474C0E10802713C63792B8986`
+
+Include in your report: a description of the vulnerability, steps to reproduce,
+affected versions, potential impact, and any proof-of-concept code.
+
 We are particularly interested in reports concerning:
-* Bypassing the AEAD metadata binding.
-* Flaws in the KDF chain (Argon2id + RandomX fusion).
-* Implementation errors in the PQC wrappers.
+* Bypassing the AEAD metadata binding
+* Flaws in the KDF chain (Argon2id + RandomX fusion)
+* Implementation errors in the PQC wrappers
+
+### What to Expect
+
+- **Initial Response:** within 48 hours we acknowledge receipt
+- **Status Updates:** every 7 days on our progress
+- **Resolution Timeline:** we aim to resolve critical issues within 30 days
+- **Disclosure:** we follow coordinated-disclosure practices
+
+### Vulnerability Handling Process
+
+1. **Triage:** verify and assess severity
+2. **Fix Development:** develop and test a fix
+3. **Release:** release a security patch for supported versions
+4. **Announcement:** publish a security advisory with proper credit
+5. **CVE Assignment:** critical vulnerabilities receive CVE identifiers
+
+Accepted vulnerabilities are fixed in the next security release, documented in
+our advisories, and credited to the reporter (unless anonymity is preferred).
+Declined reports receive a detailed explanation and configuration guidance where
+relevant.
+
+## Security Advisories
+
+### ADVISORY 2026-01: Predictable Salt Derivation in Multi-Round KDF — Resolved
+
+**Severity:** High (CVSSv3 8.1) · **CWE-330** (Use of Insufficiently Random Values)
+**Affected Versions:** all versions using multi-round KDF configurations on
+format versions ≤ 6/8 (rounds > 1)
+**Fixed In:** secure chained salt derivation — Format Version 7 (v1.3.4, 1.3.x
+line) and Format Version 9 (v1.4.1, 1.4.x line); the two implementations are
+unified and equivalent.
+
+**Summary:** in the affected format versions, each round's salt for multi-round
+KDFs was derived predictably from the base salt stored in plaintext metadata:
+
+```python
+# VULNERABLE
+round_salt = SHA256(base_salt + str(round_number).encode()).digest()[:16]
+```
+
+Because `base_salt` is in plaintext metadata, an attacker with the encrypted
+file could precompute all round salts, build per-round rainbow tables, and
+parallelize cracking across rounds — so additional rounds did **not** increase
+effective security as intended.
+
+**Affected components:** Argon2 (id/i/d), PBKDF2, Scrypt, Balloon, HKDF, and the
+multi-round hash modes (BLAKE3, BLAKE2b, SHAKE-256).
+
+**Fix — secure chained salt derivation:**
+
+```python
+# SECURE
+round_salt = base_salt if round_num == 0 else previous_output[:16]
+```
+
+Each round now depends on the previous round's output, making precomputation
+impossible (round N requires rounds 0…N-1) and forcing sequential computation
+per password guess.
+
+**Mitigation:**
+- Upgrade to a fixed version (v1.3.4+ / v1.4.1+).
+- Re-encrypt sensitive files that used multi-round KDF settings so they adopt the
+  fixed format. Check the format with `openssl_encrypt info -i file.enc`.
+- **Backward compatible:** fixed releases still decrypt older format versions.
+
+**Disclosure:** discovered during an internal security audit; fixed before any
+third-party disclosure. **Credit:** internal security review.
+
+References: [Format Version 9 Specification](metadata-formats.md#version-9-specification),
+[Migration Guide](metadata-formats.md#migration-guide).
+
+## Security Hall of Fame
+
+We recognize and thank security researchers for responsible disclosure:
+
+<!-- Add entries here as they occur -->
+*No vulnerabilities reported yet. Be the first!*
+
+## Best Practices
+
+- Keep your installation up to date
+- Use strong passwords and passphrases
+- Enable post-quantum encryption for long-term data protection
+- Verify signatures when using the keyserver
+- Use HSM plugins for production key management
+- Run regular security audits of your encryption workflows
+
+## Security Features
+
+OpenSSL Encrypt includes multiple security layers:
+
+- **Post-Quantum Cryptography:** ML-KEM and ML-DSA algorithms
+- **Cascade Encryption:** multiple cipher layers for defense in depth
+- **Key Derivation:** Argon2 for password-based keys
+- **Signature Verification:** authenticated key distribution
+- **Format Versioning:** forward-compatible security improvements
+- **HSM Support:** hardware security module integration
 
 ---
 
-## 6. Anti-Oracle Policy
-To mitigate side-channel and padding oracle attacks, `openssl_encrypt` implements a strict **generic error policy**.
-* Any failure (KDF mismatch, Header corruption, or Tag verification failure) returns an identical `Decryption Failed` error.
-* We will not provide granular error messages that could leak information about the internal state of the cryptographic stack.
+For general security questions (not vulnerabilities), open a discussion on GitHub or contact us at tobster@brain-force.ch.

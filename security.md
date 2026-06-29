@@ -12,6 +12,58 @@ Our security model doesn't just focus on data confidentiality but emphasizes
 **Metadata Integrity** and **Quantum Resistance**. We believe in transparency;
 our cryptographic choices are documented to allow public audit and verification.
 
+## Threat Model & Non-Goals
+
+Stating what the tool defends against — and, just as importantly, what it does
+**not** — keeps the security claims elsewhere in this document honest. The
+cost/strength estimates in the README and the protections below are only
+meaningful within this model.
+
+### Adversary capabilities (assumed)
+
+We assume an adversary who can:
+
+- obtain the **encrypted container** (at rest or in transit) and any number of
+  ciphertexts, and store them indefinitely (e.g. "harvest now, decrypt later");
+- read, modify, truncate, reorder, or replay the container's **bytes and
+  metadata** before it reaches the recipient;
+- run **massively parallel** offline guessing against the password/KDF using
+  GPU/ASIC clusters (this is why per-guess memory-hardness, not chaining, is the
+  load-bearing defense — see the README KDF section);
+- access a **future cryptographically-relevant quantum computer** (motivating the
+  hybrid PQC layer).
+
+### Protected assets
+
+- **Confidentiality** of the plaintext payload.
+- **Integrity / authenticity** of the payload *and* of the metadata bound as AEAD
+  associated data (tampering is detected on decrypt; see *Metadata Binding*).
+- **Key-recovery resistance** against classical and (via hybrid KEMs) quantum
+  attackers, bounded by password strength and KDF parameters.
+
+### Non-goals (explicitly NOT defended)
+
+- **A compromised endpoint.** If the machine running the tool is compromised
+  (malware, a hostile OS, a memory-scraping attacker with the process live), the
+  password and plaintext are exposed. Secure-memory handling is best-effort
+  hardening, not a defense against a privileged local attacker.
+- **Traffic analysis & metadata-about-metadata.** File existence, size, count,
+  timing, and access patterns are not concealed.
+- **Plaintext-length confidentiality.** The standard container does **not** hide
+  the plaintext size — ciphertext length leaks plaintext length (minus framing
+  overhead). Length-hiding padding is a future consideration (see
+  [`docs/FORMAT.md`](docs/FORMAT.md) §17).
+- **Side-channels in the host/runtime.** Constant-time behavior cannot be
+  guaranteed under CPython (timing, cache, GC, and memory-deallocation
+  side-channels are out of scope); we rely on a generic-error policy
+  (see *Anti-Oracle Policy*) rather than provable constant-time execution.
+- **Supply-chain compromise of the distribution itself.** The integrity tripwire
+  (below) detects casual tampering, not a determined supply-chain attacker — see
+  the scope note in *Source-Code Integrity Verification*.
+- **Foreign-format parsing safety.** Read-only consumption of third-party formats
+  (age / OpenPGP) is a distinct, untrusted attack surface and is not covered by
+  these guarantees.
+
 ## Supported Versions
 
 We take security seriously and provide security updates for the following versions:
@@ -47,6 +99,16 @@ gpg --verify openssl_encrypt/integrity/manifest.json.asc \
 > not cryptographic proof — the verifier ships in the same package it checks. Only
 > manual `gpg` verification against an out-of-band fingerprint is authoritative.
 >
+> **Scope (what this is *not*).** The signed manifest detects casual or accidental
+> tampering of the covered source files after the fact. It is **not** a substitute
+> for proper supply-chain integrity — signed/attested release artifacts,
+> reproducible builds, and verification of dependencies — and it does not protect
+> against an attacker who controls the distribution channel (they can ship a
+> matching signature). It also carries an ongoing **maintenance cost**: the
+> manifest must be re-signed whenever a covered file legitimately changes, or
+> verification produces false alarms. Treat it as defense-in-depth, not as the
+> primary supply-chain control.
+>
 > **Note:** the source-integrity signing key has been rotated from the development
 > bootstrap key to the production key generated on a trusted machine (fingerprint
 > above); confirm it out-of-band before trusting any verification result.
@@ -64,6 +126,11 @@ gpg --verify openssl_encrypt/integrity/manifest.json.asc \
 A core requirement of this tool is the cryptographic binding of file metadata
 (the JSON header) to the encrypted payload, achieved through **Authenticated
 Encryption with Associated Data (AEAD)**.
+
+> The authoritative, byte-level description of the container — including exactly
+> which metadata fields are bound as AAD and how they are canonicalized — lives in
+> the [On-Disk Format Specification](docs/FORMAT.md) (§6). This policy document
+> states intent; FORMAT.md is normative for interoperability.
 
 ### Metadata Binding (AAD)
 
@@ -159,14 +226,71 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-02: Sequential-XOR Last-Stage Cancellation (KDF Cost Bypass) — Resolved
+
+**Severity:** High · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected on-disk versions:** files written in **sequential XOR** mode —
+`format_version ∈ {8, 10}` (the `--xor` / `--use-xor-composition` option). **Not**
+affected: the default `format_version 9`, independent XOR (`v11`/`v13`), or
+streaming (`v12`).
+
+**Summary:** in sequential XOR, the key is the XOR of each stage's normalized
+output snapshot. The code *also* appended the chain's final value to that
+accumulator — but the final value equals the **last stage's own snapshot**, so the
+two XOR to **zero** and the last stage cancels out of the key entirely:
+
+```python
+# accumulator already contains the last stage's snapshot, then:
+sequential_result = normalize(final_chain_value)   # == last stage's snapshot
+xor_accumulator.append(sequential_result)          # XORs to 0 -> last stage cancels
+```
+
+**Impact:** the last enabled stage's output cancels out of the key, so the key no
+longer depends on it. The surviving terms are the **initial** hash snapshot —
+`SHA256(plaintext-password ‖ original-salt)`, computed *before* the chain runs
+(not a derived/chained value) — XOR'd with any earlier, non-final stage snapshots.
+For an **Argon2-only** configuration (a common choice) Argon2 *is* the last stage,
+so the key reduces to exactly that cheap initial `SHA256(pw‖salt)`, **independent
+of the configured Argon2 time/memory cost**: an attacker derives the key at
+plain-SHA256 speed, bypassing the advertised memory-hardness. With additional
+(hash) stages the key is the initial hash XOR'd with those cheap, non-memory-hard
+snapshots; with multiple KDFs only the last cancels (cost reduced, not
+eliminated). Either way the memory-hard KDF placed last is bypassed.
+
+**Fixed In:** `format_version 13` (`xor_mode: "sequential"`, v1.4.x **and** v1.5.x),
+which drops the redundant append so every stage contributes. `--xor` now writes
+v13.
+
+**Mitigation:**
+- Re-encrypt any `--xor` files (especially single-KDF configs). The default mode
+  and independent XOR (now the default for templates) were never affected.
+- Existing v8/v10 files still **decrypt** (their derivation is preserved,
+  append-only), but remain weak until re-encrypted. Check with
+  `openssl-encrypt info -i file.enc` (look for `xor_mode: sequential` and
+  `format_version` 8/10).
+
+**Disclosure:** found during internal review of the XOR composition modes; fixed
+before any third-party disclosure. **Credit:** internal security review.
+
 ### ADVISORY 2026-01: Predictable Salt Derivation in Multi-Round KDF — Resolved
 
 **Severity:** High (CVSSv3 8.1) · **CWE-330** (Use of Insufficiently Random Values)
-**Affected Versions:** all versions using multi-round KDF configurations on
-format versions ≤ 6/8 (rounds > 1)
+**Affected on-disk versions:** files written at **format_version ≤ 6** with
+multi-round KDF configs (rounds > 1). Format version 8 used the predictable rule
+**only in pre-release builds** (1.4.0 alpha.1 … beta.9) and was never a stable
+write-default, so predictable-salt v8 files are not expected to exist.
 **Fixed In:** secure chained salt derivation — Format Version 7 (v1.3.4, 1.3.x
 line) and Format Version 9 (v1.4.1, 1.4.x line); the two implementations are
 unified and equivalent.
+
+> **Status note (current code).** The shipped decryptor gates the secure rule at
+> `format_version >= 7`, so **v7, v8, v9, and v10+ are all read with the secure
+> derivation** — only v3–v6 use the legacy predictable rule. v8 was deliberately
+> aligned with v10 (commit `22059bab`, v1.4.0); see
+> [docs/FORMAT.md](docs/FORMAT.md) §7.2 and
+> [metadata-formats.md](openssl_encrypt/docs/metadata-formats.md). A hypothetical
+> predictable-salt v8 file (only producible on a pre-beta.10 build) would not
+> decrypt under current code; this is accepted as out of scope.
 
 **Summary:** in the affected format versions, each round's salt for multi-round
 KDFs was derived predictably from the base salt stored in plaintext metadata:

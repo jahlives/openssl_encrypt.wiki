@@ -226,6 +226,734 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-19: A Planted Template File Can Rank Itself First and Downgrade Key Derivation — Resolved
+
+**Severity:** Medium · **CWE-345** (Insufficient Verification of Data Authenticity) / **CWE-732** (Incorrect Permission Assignment for Critical Resource) / **CWE-757** (Selection of Less-Secure Algorithm)
+**Affected versions:** all releases with the template subsystem, up to and including **1.4.8** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).** Scope differs by line: the self-asserted-ranking issue (item 1) is **1.4.x only** — the template-management subsystem (`template list`/`compare`, `template_manager.py`) does not exist on 1.5.x — while the key-derivation downgrade and directory-permission issues (item 2) apply to **both lines** through the `encrypt --template` path.
+
+**Summary:** the template subsystem trusted a template file for two things it should not have. (1) The metadata-bearing format took `security_score`/`security_level` **verbatim from the file** with no recomputation, and `list_templates()` sorts by that score — so a file claiming `"security_score": 99.0` ranked first, ahead of the genuinely strong built-in templates (1.4.x only). (2) A template's `hash_config` was applied to an encryption after only a structural check, with **no floor** on the KDF parameters, so a template could set e.g. `pbkdf2_iterations: 1` with Argon2 disabled — a key-derivation downgrade delivered through the `encrypt --template` interface (both lines). Compounding both, the template directory was created without an explicit mode (typically **0755**, group/other-writable), so another local user could plant a template into it (both lines).
+
+**Impact:** a local user with write access to the template directory could plant a `.json`/`.yaml` template that (a) on 1.4.x advertises a top security rating and sorts to the front of `template list`, and (b) on either line applies weak key derivation to files encrypted with `--template` — making them far cheaper to brute-force. This is a local attack (write access to the template directory is required); it does not disclose keys or allow code execution, and after the fix the operation still proceeds. Rated Medium accordingly.
+
+**Fixed in 1.4.9 / 1.5.0:** on 1.4.x, the self-asserted rating is **recomputed from the actual config on load** (`_recompute_security_rating`), so a file's claimed score/level is always discarded and a config that cannot be analysed scores 0 (ranks last); built-in templates are trusted and analyzer-scored as before. On **both lines**, applying a file template now **warns loudly** when its KDF parameters fall below a floor (no memory-hard KDF — Argon2 ≥ 64 MiB, scrypt N ≥ 16384, or Balloon space_cost ≥ 65536 — and pbkdf2 below the 600 000 OWASP minimum), and the template directory has its group/other **write** bits stripped best-effort on both the template-management path (1.4.x) and the `encrypt --template` read path (both lines; read preserved for multi-user installs), closing the plant-a-template vector.
+
+**Caveat on the KDF warning:** the weak-template warning is **advisory only** — the encryption still proceeds (this is the chosen behaviour, so a deliberately fast/test template is not blocked), and it is written to **stderr**, so in scripted or stderr-redirected use it may go unseen. The load-bearing protection against a *planted* template is therefore the directory-permission tightening; the warning is a second line of defence for a template the owner themselves configured weakly.
+
+**Mitigation for existing installs:** ensure the template directory (`<package>/templates`) is not group/other-writable (`chmod go-w`), and review any non-built-in template files you did not create — a file declaring a high `security_score` with weak `hash_config` (low `pbkdf2_iterations`, no Argon2/scrypt) is the pattern to remove.
+
+**Credit:** found during the security review of the gitlab#167 fix (gitlab#169).
+
+### ADVISORY 2026-18: `identity create --hsm onlykey` Silently Binds the Identity to the YubiKey — Resolved
+
+**Severity:** Medium · **CWE-440** (Expected Behavior Violation) / **CWE-636** (Not Failing Securely)
+**Affected versions:** all releases with OnlyKey identity protection, up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `identity create --hsm onlykey` computed the correct HSM type
+(`onlykey`) and used it only for a pre-flight availability check;
+`Identity.generate()` had no `hsm_type` parameter and constructed the key
+protection service with the `"yubikey"` default. Worse, the identity's recorded
+`hsm_config.hsm_type` was never consulted for plugin selection anywhere — both
+the private-key encryption (`_encrypt_private_key`) and decryption
+(`_decrypt_private_key`) paths also built the service with the bare `"yubikey"`
+default. So an OnlyKey selection was silently dropped: plugin selection was
+`"yubikey"` at every real key-derivation site.
+
+**Impact:** the identity is bound to a **different hardware trust anchor than
+the user selected**. With only an OnlyKey present, creation fails with a
+misleading `no Yubikey available` error despite the pre-flight passing. With
+both a YubiKey and an OnlyKey present, creation succeeds and the identity is
+silently **YubiKey-bound** — recorded, encrypted and decrypted with the YubiKey
+plugin — and can never be opened with the OnlyKey the user chose. This is a
+wrong-device-binding correctness bug with an availability/data-loss angle: a
+user who believes the OnlyKey gates the identity, and later retires or loses the
+YubiKey, is locked out. It is not remotely exploitable — there is no adversary,
+no key disclosure, and the identity remains protected by a real password + HSM —
+so no GHSA/CVE is assigned; it is recorded here for the wrong-trust-anchor and
+lockout risk.
+
+**Fixed in 1.4.9 / 1.5.0:** `Identity.generate()` takes an `hsm_type` parameter
+(default `"yubikey"` for backward compatibility) and threads it into the
+protection service; `identity create` passes the selected device through; and
+`_encrypt_private_key` / `_decrypt_private_key` build the service from the
+identity's recorded `hsm_config.hsm_type`, so an OnlyKey identity uses the
+OnlyKey plugin end to end. The device names in the HSM error messages now
+reflect the configured device instead of hardcoding "Yubikey". Existing YubiKey
+identities are unaffected: the `"yubikey"` default and the legacy
+`hsm_type`-absent fallback both keep selecting the YubiKey plugin.
+
+**Mitigation for existing identities:** if you ran `identity create --hsm
+onlykey` (or `onlykey-only`) on an affected release with both a YubiKey and an
+OnlyKey attached, the resulting identity is gated by the YubiKey, not the
+OnlyKey. Confirm which device unlocks it, and re-create the identity on a fixed
+release to bind it to the OnlyKey.
+
+**Credit:** found tracing gitlab#161 during desktop-GUI work; confirmed by a
+crypto-lens review (gitlab#218 finding 3).
+
+### ADVISORY 2026-17: File Password Printed in Cleartext by the `--debug` argv Dump for Bundled and Abbreviated Option Spellings — Resolved
+
+**Severity:** Medium · **CWE-532** (Insertion of Sensitive Information into Log File) / **CWE-215** (Insertion of Sensitive Information Into Debugging Code)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** under `--debug`, the tool prints its own argv, routing
+secret-valued options through the `debug_secret()` redaction chokepoint first.
+`sanitize_argv_for_debug` selected what to redact by **exact string
+membership** in `SECRET_VALUE_CLI_OPTIONS`, plus two special cases:
+`--option=value`, and a rule matching a token that literally starts with `-p`.
+argparse accepts two further spellings that neither covers.
+
+The `encrypt` subparser declares `-a/--armor`, `-f/--overwrite` and
+`-s/--shred` as `store_true` on the same parser as the value-taking
+`-p/--password`, so argparse resolves `-apHunter2` to `-a` plus
+`-p=Hunter2` — a token that does not start with `-p`. Separately, no parser
+sets `allow_abbrev=False`, so an abbreviated long option such as
+`--manifest-p` binds `--manifest-password` while matching no set member.
+
+**Impact:** the file password is written to stderr in cleartext, under the
+plain `--debug` mode whose own banner states that secrets are redacted (the
+loud cleartext warning is reserved for `--debug --unsafe-show-secrets`).
+stderr is not a private channel: it reaches terminal scrollback, is merged by
+`2>&1`, lands in CI job logs, and the desktop GUI keeps a persistent debug
+log. The value bypasses the `debug_secret()` chokepoint entirely.
+
+**Reachability in a released version — measured, not assumed:** the v1.4.8
+sanitizer was lifted verbatim from the `v1.4.8` tag and executed:
+
+```
+LEAK  ['secret.txt', '-apHunter2']              <- crypt --debug encrypt -i secret.txt -apHunter2
+LEAK  ['-ap', 'Hunter2']                        <- crypt --debug encrypt -i secret.txt -ap Hunter2
+safe  ['secret.txt', '-p<redacted: 7 bytes>']   <- the only spelling covered
+```
+
+The `--manifest-p` variant additionally requires `create-usb`, which is
+unreachable before 1.4.9 (gitlab#179), so that one affects no release.
+
+**Fixed in:** 1.4.9 / 1.5.0. Each token is now resolved the way argparse
+resolves it before the redaction decision: long options by unambiguous
+prefix, short-option bundles by walking the letters until a secret-valued
+short option is reached, redacting either the attached remainder or the
+following token. Ambiguity fails **closed** — an unresolvable option that
+could name a secret is redacted, the opposite of the command scan's default,
+because printing a password is worse than redacting a filename.
+
+**Mitigation:** rotate any password used with `--debug` together with a
+bundled (`-ap…`, `-afsp…`) or abbreviated (`--passw`, `--pass`) spelling, and
+review any retained terminal logs, CI output, or GUI debug logs for it. The
+documented `-p PASSWORD` and `-pPASSWORD` forms were always redacted
+correctly and are unaffected.
+
+**Disclosure:** found during the follow-up security review of gitlab#177
+(argv-layer scanning), which examined the surrounding argv handling after the
+initial fix. Tracked as gitlab#209 / GHSA-jgvm-7jxv-cgcc (held until release).
+
+### ADVISORY 2026-16: Post-Quantum Keyfile Written Without Encryption by a Duplicate Code Path — Resolved
+
+**Severity:** Medium · **CWE-312** (Cleartext Storage of Sensitive Information) / **CWE-1041** (Redundant Code)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `crypt_cli.py` carried two independent implementations of the
+`--pqc-keyfile` save/load logic. Commit `320305ee` added password-wrapping to
+the copy that existed at the time; `c41a3a1cb` ("fix for claude code massive
+deletions") reconstructed the file and reintroduced the pre-fix plaintext
+pattern as a *second* copy; and `aef4ab42` (gitlab#131 / F16,
+GHSA-fmjx-p826-6fvr) later upgraded the wrapping to Argon2id, its own commit
+message describing "the one write site". The duplicate wrote `private_key` as
+bare base64 with no `key_encrypted` marker, and its loader read `private_key`
+unconditionally, so a properly wrapped keyfile would have had its AES-GCM
+ciphertext base64-decoded and used as if it were the key.
+
+**Impact:** a `.pqc` keyfile written by the duplicate path holds the long-lived
+post-quantum private key with **no wrapping at all** — anyone who obtains the
+file has the key outright, with no password to brute-force first, which is the
+weakness GHSA-fmjx-p826-6fvr was raised to remove. The keyfile was also created
+through a bare `open(path, "w")`, so its mode came from the umask (typically
+0644) rather than 0600.
+
+**Reachability in a released version — measured, not assumed:** `--pqc-gen-key`
+is not accepted by the documented `encrypt` subcommand: `openssl-encrypt
+encrypt --pqc-gen-key …` exits 2 with `unrecognized arguments`. But `main()`
+selects the subparser route only when the first non-flag token is a subcommand
+name, so putting an option *before* the subcommand — `openssl-encrypt -i
+file.txt encrypt --overwrite --pqc-gen-key --pqc-keyfile k.pqc --algorithm
+ml-kem-768-hybrid` — makes `file.txt` the apparent command, falls through to the
+monolithic parser, and **does** run the save path. Verified against the
+pre-fix code: exit 0, keyfile written.
+
+What that run produces is a keyfile that is ultimately **wrapped**, at mode
+**0644**. Both copies execute in the same invocation: the cleartext writer runs
+first inside the `--overwrite` branch, and the Argon2id writer then runs and
+overwrites the same path. So the unwrapped private key is written to disk and
+replaced moments later, rather than persisting — the exposure is to anyone able
+to read the file inside that window, or to recover the freed blocks afterwards,
+not to anyone who finds the keyfile later. The 0644 mode, by contrast,
+persisted.
+
+A second consequence of the two writers running in sequence: the key saved to
+the keyfile is not the key used for the encryption, so a keyfile produced this
+way does not correspond to the file produced alongside it. No data is lost —
+the file password recovers the plaintext — but the keyfile is useless.
+
+**Fixed in 1.4.9 / 1.5.0:** the duplicate is deleted. `--pqc-gen-key` is now
+declared on the real `encrypt` subparser, so the wrapped save path is reachable
+as documented; a `--pqc-keyfile` naming a non-existent path without it is
+refused with an instruction rather than silently ignored; and the keyfile is
+written through `create_secure_file(..., exclusive=True)`, so it is created
+0600, a pre-planted symlink or FIFO at that path is refused rather than
+followed, and an existing file is never silently clobbered.
+
+**Mitigation for existing keyfiles:** inspect any `.pqc` keyfile you hold. If
+it lacks a `key_encrypted` field, the private key inside it is stored in the
+clear — treat it as compromised, regenerate the key pair, and re-encrypt
+anything protected by it.
+
+**Credit:** found during the source review of gitlab#153 and confirmed by
+tracing CLI reachability.
+
+### ADVISORY 2026-15: Contact Stored Under an Own Identity's Name Silently Substitutes Its Keys on Deletion — Resolved
+
+**Severity:** High · **CWE-706** (Use of Incorrectly-Resolved Name or Reference) / **CWE-345**
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-8gmx-w9m8-vx7q](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-8gmx-w9m8-vx7q)
+
+**Summary:** `IdentityStore.get_by_name` resolves own identities before
+contacts, but `add_identity` chose its destination directory purely from
+whether the identity was an own one. Importing a contact whose name matched an
+existing own identity created a **shadowed** contact entry — invisible while
+the own identity existed, since every lookup resolved the own identity first.
+`delete_identity` removed only the first location it found, so deleting the own
+identity left the shadow in place and `get_by_name` then resolved to the
+contact's keys under a name the user trusts. `identity list` showed both
+entries under one name with no disambiguation.
+
+**Impact:** recipient resolution goes through `get_by_name`, so this is a live
+key substitution: after the user deletes their own identity — an ordinary
+action, e.g. following a key rotation — files encrypted to that name are
+encrypted to the attacker's key. The TOFU key-change dialogue fires on the
+import, but it is a gate about a *changed key*: it is designed to be passable
+with `--allow-key-change`, and it does not fire at all when the fingerprints
+match. The desktop GUI's contact-import alias field made this materially easier
+to reach, turning "guess a name and get the user past a warning about a bundle
+claiming to be their own identity" into "the user types their own identity's
+name into a free-text alias box".
+
+**Fixed in 1.4.9 / 1.5.0:** `add_identity` refuses a name that already exists
+as the other kind, in both directions and independently of the key-change gate
+— a name resolves to one key, so the collision fails closed on its own.
+`delete_identity` removes both locations, so a store that already contains a
+shadow cannot promote it. `IdentityStore.find_shadowed_names()` reports
+colliding names, and `identity list` surfaces them in both its human output and
+its `--json` document.
+
+**Mitigation:** upgrade. On an affected version, run `identity list` and look
+for a name appearing as both an own identity and a contact; verify any such
+contact's fingerprint out of band before deleting anything.
+
+**Remediation note:** `identity delete <name>` removes **both** entries by
+default, which is correct for a collision — leaving a resolvable shadow is the
+substitution — but destroys the own identity's private keys. Use
+`--kind own|contact` to remove one side, and back up the identity store first.
+
+**Disclosure:** internal security review of the contact-import path
+(2026-07-26, gitlab#173). **Credit:** internal security review.
+
+### ADVISORY 2026-14: Imported Identity Email Printed Unsanitized Lets ANSI Escapes Forge the Fingerprint Verification Line — Resolved
+
+**Severity:** Medium · **CWE-150** (Improper Neutralization of Escape, Meta, or Control Sequences) / **CWE-20**
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-qjr2-x6mr-8xgf](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-qjr2-x6mr-8xgf)
+
+**Summary:** `Identity.import_public` validated the identity `name` but accepted
+the `email` field of an imported identity document completely raw, and the CLI
+printed it to the terminal unsanitized (`identity import` success output,
+`identity list`, `identity show`) — directly above the `Fingerprint:` line. A
+JSON string may carry `\u001b` escape sequences (the JSON security validator
+rejects only *literal* control characters, whose escaped source text is
+printable), so a crafted bundle's email could carry ANSI cursor-movement
+sequences that overwrite the genuine fingerprint line with one the victim
+trusts. The same class existed on the **keyserver TOFU trust prompt** — which
+renders a *remotely fetched* bundle's `name`/`email`/`created_at` raw around
+the fingerprint it tells the user to verify out of band, where the bundle's
+self-signature is no defence (it verifies against the signing key shipped *in*
+the bundle) — on stored identity files read back from disk (an
+`--identity-store` directory feeds `list`/`show` and the TOFU key-change
+warning with no import-time check), on a signature sidecar
+(`signer_fingerprint` printed before any cryptographic check; `algorithm`
+echoed by the unsupported-algorithm error pre-verification; and the
+display-only `component` name — deliberately excluded from the signed
+payload, so any tamperer can rewrite it on a *valid* signature — printed
+inside the GOOD-signature verdict block), on a keyserver's raw HTTP error
+body reaching the terminal through exception messages, and on error paths
+where a rejected identity name or `--alias` was interpolated verbatim into
+the `IdentityError` message the CLI echoes.
+
+**Impact:** out-of-band fingerprint comparison is the only authenticity
+mechanism the identity design has. An attacker who can deliver an identity
+bundle to the victim — the normal contact-exchange flow (`--file`, the GUI's
+paste field) or a keyserver response — can forge the fingerprint readout used
+for that comparison, enabling exactly the key substitution the TOFU pinning
+ceremony exists to surface.
+
+**Fixed in 1.4.9 / 1.5.0:** identity metadata is validated at every boundary —
+`import_public`, `Identity.generate` (`identity create --email` is the
+producer side: the value is exported verbatim and uploaded), `Identity.load`,
+and `PublicKeyBundle` validate `email` (string, ≤ 320 chars, no control
+characters), `fingerprint` (colon-separated lowercase hex, the only shape the
+tool has ever written), and `created_at` (≤ 64 chars, no controls);
+`parse_signature` format-validates `signer_fingerprint`, `algorithm`, and
+every `component` name; keyserver HTTP error bodies are truncated and
+sanitized; and `identity.json` is read bounded, explicitly UTF-8, and through
+the JSON security validator. A display sanitizer
+escapes C0 controls, DEL, the C1 range (one-byte CSI introducers included),
+backslash (output unambiguity), and the bidi/format controls (honoured by
+VTE/Kitty, able to visually reverse an email within its line) at every
+terminal display of these fields: the identity CLI, the keyserver trust
+prompt and `keyserver search`, the TOFU key-change warning, the
+verified-signature sender line, and every identity CLI error path. Escaping
+rather than stripping keeps the evidence visible.
+
+**Mitigation:** upgrade. Contacts and cached keyserver bundles imported by
+earlier versions with crafted fields are neutralized at display time by the
+same sanitizer; re-verify the fingerprint of any contact imported or trusted
+via the keyserver prompt on an affected version if the displayed readout was
+relied upon.
+
+**Disclosure:** internal security review of the contact-import path
+(2026-07-26, gitlab#172). **Credit:** internal security review.
+
+### ADVISORY 2026-13: Plugin-Signing Trust-Anchor Enrollment Accepts a Partial/Suffix Fingerprint Match — Resolved
+
+**Severity:** Low · **CWE-297** (Improper Validation of Certificate/Key with Host Mismatch, adapted) / **CWE-347**
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-xg52-638v-jc5m](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-xg52-638v-jc5m)
+
+**Summary:** `enroll_trust_key` bound a plugin-signing trust anchor to the
+operator-confirmed fingerprint using suffix-tolerant matching
+(`got.endswith(exp) or exp.endswith(got)`). Confirming a short GPG key id (e.g.
+an 8-hex / 32-bit short id, a known-forgeable identifier) let a key whose full
+fingerprint merely ends with those characters be enrolled as a trusted anchor.
+
+**Impact:** an attacker who can influence which public-key file is enrolled, and
+whose crafted key's fingerprint collides on the short id the operator confirms,
+gets their key enrolled as a plugin-signing trust anchor. That anchor then
+vouches for arbitrary attacker-signed plugins, which pass even the ENFORCE
+signature policy — a path to plugin code execution. Narrow: it requires the
+operator to confirm a short id rather than the full fingerprint.
+
+**Fixed in 1.4.9 / 1.5.0:** enrollment now requires the confirmed value to equal
+the **full primary-key fingerprint exactly** (case-insensitive,
+whitespace-stripped); short or partial confirmations are rejected.
+
+**Mitigation:** upgrade, and re-verify any trust anchors enrolled on an earlier
+version by confirming their full 40-character fingerprint out of band.
+
+**Disclosure:** internal multi-agent security scan (2026-07-24, gitlab#136).
+**Credit:** internal security review.
+
+### ADVISORY 2026-12: Plugin Sandbox Authorizes Sibling Directories via a Bare Path Prefix — Resolved
+
+**Severity:** Low · **CWE-706** (Use of Incorrectly-Resolved Name or Reference) / **CWE-282**
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-vr4h-5xqv-xxxf](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-vr4h-5xqv-xxxf)
+
+**Summary:** `PluginSandbox._is_safe_path` authorized a file path with a bare
+string-prefix match against the allowed directories (temp dir, stdlib, the
+plugin's config dir, and the plugin's code dir). A path was wrongly authorized
+whenever it shared the textual prefix of an allowed directory, e.g.
+`.../plugins/foobar` matched the directory allowed for plugin `foo`.
+
+**Impact:** a sandboxed plugin `foo` (without `READ_FILES`) could read and write
+another plugin's private config/data directory under
+`~/.openssl_encrypt/plugins/` and read another plugin's code directory — a
+cross-plugin authorization break (IDOR-style) within the same user, defeating the
+per-plugin isolation the sandbox intends. Bounded: it does not reach arbitrary
+filesystem paths and stays within the user account.
+
+**Fixed in 1.4.9 / 1.5.0:** each allowed directory is matched as itself or with a
+trailing path separator (`dir` or `dir + os.sep`), so a prefix-sharing sibling is
+no longer authorized. The pre-existing realpath/normpath anti-traversal check is
+unchanged.
+
+**Mitigation:** upgrade. No file-format or configuration change is required.
+
+**Disclosure:** internal multi-agent security scan (2026-07-24, gitlab#133).
+**Credit:** internal security review.
+
+### ADVISORY 2026-11: Keyserver Bearer Token Echoed in Cleartext in the `--debug` argv Dump — Resolved
+
+**Severity:** Low · **CWE-532** (Insertion of Sensitive Information into Log File)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-jqqp-pf9j-889j](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-jqqp-pf9j-889j)
+
+**Summary:** the keyserver API bearer token, supplied as the positional argument
+to `keyserver set-token <token>`, was not covered by the `--debug` argv
+redaction (`sanitize_argv_for_debug` only redacts named secret options). Under
+`--debug` — even without `--unsafe-show-secrets` — the token was echoed in
+cleartext in the `DEBUG: sys.argv = ...` dump to stderr.
+
+**Impact:** an operator debugging with `openssl-encrypt --debug keyserver
+set-token <API_TOKEN>` leaks the token in cleartext to stderr, where CI logs or
+shell history capture it for anyone with log access — a persisted credential
+disclosure for a secret the tool otherwise stores securely.
+
+**Fixed in 1.4.9 / 1.5.0:** the positional value after `set-token` is now routed
+through the `debug_secret` redaction chokepoint, so it is redacted by default and
+shown only under `--debug --unsafe-show-secrets`. (Note: the token is still a CLI
+positional, so it remains visible in `ps`/`/proc` and shell history — prefer not
+passing long-lived tokens on the command line.)
+
+**Mitigation:** upgrade, and **rotate** any keyserver token that was previously
+used with `--debug` and may be present in logs or history.
+
+**Disclosure:** internal multi-agent security scan (2026-07-24, gitlab#134).
+**Credit:** internal security review.
+
+### ADVISORY 2026-10: Portable-USB Integrity Gaps (Added Files / Root Autorun) and Fixed KDF Salt — Resolved
+
+**Severity:** Medium · **CWE-354** (Improper Validation of Integrity Check Value) / **CWE-760** (Use of a Predictable Salt)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-8jx3-27qf-3p97](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-8jx3-27qf-3p97)
+
+**Summary:** the portable-USB feature (`create-portable-usb` / `verify-usb`)
+treats the removable drive as untrusted (an attacker with physical write
+access). Two weaknesses were found:
+
+- **F13 — integrity check missed additions and root autorun.** Integrity
+  verification only re-hashed the files recorded in the manifest, so a file
+  **added** to the drive was never noticed, and the root-level `autorun.*` files
+  (which live above the portable directory and are auto-executed by the OS on
+  insert) were not covered at all. An attacker could add a malicious script or
+  an autorun payload and the integrity check still reported the drive intact.
+- **F14 / F19 — predictable fixed KDF salt.** The drive encryption key (and the
+  cryptographic hash-manifest fallback) were derived with a globally-constant,
+  source-embedded salt for any drive lacking a per-drive salt file, defeating
+  precomputation resistance — an attacker with such a drive could run an offline
+  rainbow-table attack against the known constant salt.
+
+**Impact:** on an affected drive, malicious files or an autorun payload added by
+an attacker were not detected by `verify-usb`, and the drive password was more
+cheaply attackable offline due to the shared fixed salt.
+
+**Fixed in 1.4.9 / 1.5.0:** new drives use a unique random per-drive salt
+(`salt.bin`), including the hash-manifest fallback path (F19); the main
+key-derivation path was hardened first. Integrity verification now writes a v2
+manifest that is an **allowlist** of every file in the tool tree (plus the root
+`autorun.*` hashes), so it flags **any** file added afterward — a planted
+library/binary or any other payload, not just a fixed set of extensions — as
+well as any tampered, added, or removed root autorun file. The user's mutable
+workspace (`data/`) and `logs/` are excluded, so normal use still verifies.
+Drives created before the fix carry no v2 marker and verify exactly as before
+(backward compatible).
+
+**Mitigation:** upgrade to 1.4.9 or 1.5.0 and **re-create** portable USB drives
+so they gain the per-drive salt and the v2 integrity manifest. Until then, do
+not rely on `verify-usb` to detect added/autorun files on a drive an attacker
+may have written to, and treat a pre-fix drive's password as only as strong as
+its offline-attack cost against the fixed salt.
+
+**Disclosure:** found during the internal multi-agent security scan
+(2026-07-24, gitlab#132 findings F13/F14/F19); fixed before any third-party
+disclosure.
+**Credit:** internal security review.
+
+### ADVISORY 2026-09: Weak 10k-PBKDF2 Dual-Encryption File-Password Verifier in Cleartext Metadata — Resolved
+
+**Severity:** Low · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-fmjx-p826-6fvr](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-fmjx-p826-6fvr)
+
+**Summary:** dual-encrypted files (keystore password + file password) carried a
+`pqc_dual_encrypt_verify` field in cleartext metadata — a PBKDF2-HMAC-SHA256
+hash of the file password at only 10,000 iterations, used as a pre-check of the
+second-factor file password on decrypt.
+
+**Impact:** an attacker who obtains a legacy dual-encrypted file can extract
+`pqc_dual_encrypt_verify` and its salt from the base64 header and run an offline
+PBKDF2-SHA256 (10k) dictionary attack to recover the second-factor **file
+password**, undermining the two-factor guarantee — from the file alone, without
+the keystore.
+
+**Fixed in 1.4.9 / 1.5.0:** the weak verifier is no longer recomputed, trusted,
+or propagated into re-processed metadata. The file password is authenticated by
+the dual-encryption **AES-GCM tag** during keystore key retrieval
+(`PQCKeystore.get_key`), which derives the file key with the keystore's own
+Argon2id KDF and is not brute-forceable offline. The single state where that tag
+would not gate the file password — a file that claims dual encryption backed by
+a non-dual keystore key entry (a metadata/keystore mismatch) — now **fails
+closed** in `get_key`, so dropping the pre-check cannot let a wrong file password
+through. The write side already stopped emitting the verifier, so files written
+by 1.4.9 / 1.5.0 contain no such hash.
+
+**Mitigation:** upgrade to 1.4.9 or 1.5.0 and **re-encrypt** legacy
+dual-encrypted files so the weak `pqc_dual_encrypt_verify` hash is dropped from
+their metadata. The two-factor protection itself remained sound (the keystore
+AES-GCM tag is the real gate); the exposure was the offline brute-forceability
+of the stored pre-check hash.
+
+**Disclosure:** found during the internal multi-agent security scan
+(2026-07-24, gitlab#131 finding F18); fixed before any third-party disclosure.
+**Credit:** internal security review.
+
+### ADVISORY 2026-08: Weak PBKDF2 (100k) Wrapping of the PQC Private Key in `.pqc` Keyfiles — Resolved
+
+**Severity:** Low · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-fmjx-p826-6fvr](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-fmjx-p826-6fvr)
+
+**Summary:** a keyfile created with `--pqc-keyfile` stores the long-lived
+post-quantum private key wrapped under an AES-256-GCM key derived from the
+keyfile password with a single PBKDF2-HMAC-SHA256 pass at 100,000 iterations
+(plus a redundant trailing SHA-256). That is below the OWASP 2023 PBKDF2 floor
+(600k) and orders of magnitude weaker than the Argon2id used for file and
+keystore material.
+
+**Impact:** an attacker who obtains a `.pqc` keyfile (a leaked backup, a shared
+directory) can read `key_salt` and the AES-GCM blob from the JSON and run an
+offline GPU/ASIC PBKDF2-SHA256 dictionary attack at only 100k iterations to
+recover the wrapping password and decrypt the long-term PQC private key. No
+online interaction and no other secret is required.
+
+**Fixed in 1.4.9 / 1.5.0:** new keyfiles derive the wrapping key with **Argon2id**
+and record a self-describing `key_kdf` descriptor; the redundant trailing SHA-256
+is dropped. Existing PBKDF2-wrapped keyfiles (no `key_kdf`) still decrypt via the
+legacy path, so the change is backward compatible. The Argon2 cost read from a
+keyfile is bounded (memory ≤ 2 GiB, time ≤ 64, parallelism ≤ 16) so a tampered
+keyfile cannot drive a pre-authentication memory-exhaustion crash (same class as
+ADVISORY 2026-05/2026-06).
+
+**Mitigation:** upgrade to 1.4.9 or 1.5.0 and **re-wrap existing keyfiles**
+(regenerate the keypair, or re-save the keyfile) so the private key moves onto
+Argon2id. Until then, treat any `.pqc` keyfile as only as strong as its password
+against an offline attack, and keep keyfiles out of shared/backup locations.
+
+**Disclosure:** found during the internal multi-agent security scan
+(2026-07-24, gitlab#131 finding F16); fixed before any third-party disclosure.
+**Credit:** internal security review.
+
+### ADVISORY 2026-07: Unsigned Third-Party Plugins Executed by Default (Signature Policy Defaulted to Warn) — Resolved
+
+**Severity:** Medium · **CWE-347** (Improper Verification of Cryptographic Signature) / **CWE-94** (Code Injection)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-587j-4r3v-cm2c](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-587j-4r3v-cm2c)
+
+**Summary:** the plugin loader's default signature policy was `warn`. A
+non-built-in plugin without a valid detached signature was imported and executed
+in the host process after passing only an AST-based denylist scan. That scan is a
+best-effort static filter, not a sandbox: it is bypassable through ordinary
+Python indirection (e.g. `getattr`, `__import__`, attribute chains built at
+runtime), so a plugin that avoided the literal denied names ran arbitrary code
+with the user's privileges.
+
+**Impact:** anyone able to place a `.py` file in a plugin directory the tool
+loads from — a shared/misconfigured plugin path, a malicious "plugin" shared with
+a victim, or any write access to the plugin search path — achieved arbitrary code
+execution in the context of the user running openssl-encrypt. No signature, and
+no correct password, was required. Built-in bundled plugins were never at issue
+(they ship with the package and carry a trust shortcut).
+
+**Fixed in 1.4.9 / 1.5.0:** the default signature policy is now `enforce`. A
+non-built-in plugin must carry a valid detached signature from an enrolled trust
+anchor (or the bundled project source-integrity anchor) or it is refused *before*
+its code is imported. Built-in bundled plugins keep their trust shortcut, so no
+shipped functionality changes. An unrecognized
+`OPENSSL_ENCRYPT_PLUGIN_SIGNATURE_POLICY` value now fails closed to `enforce`
+with a warning instead of silently weakening the policy. The built-in trust
+shortcut is additionally scoped to the genuinely shipped plugin subtree: the
+advertised third-party drop directories (`plugins/user`, `plugins/community`,
+`plugins/official`) are no longer treated as built-in, so a plugin placed there
+must pass the full signature + AST gate — otherwise ENFORCE would have been
+bypassable by dropping an unsigned plugin into the directory the tool advertises
+for third-party plugins. This complements ADVISORY 2026-03, which closed
+signature *verification* gaps but left the default policy permissive.
+
+**Mitigation:** upgrade to 1.4.9 or 1.5.0. Users who deliberately load unsigned
+third-party plugins can restore the previous behavior explicitly with
+`OPENSSL_ENCRYPT_PLUGIN_SIGNATURE_POLICY=warn` (or `off`), but should prefer
+signing their plugins and enrolling the signing key. On earlier versions, set the
+policy to `enforce` explicitly and do not load plugins from untrusted or
+writable directories.
+
+**Disclosure:** found during the internal multi-agent security scan
+(2026-07-24, gitlab#130); fixed before any third-party disclosure.
+**Credit:** internal security review.
+
+### ADVISORY 2026-06: Pre-Authentication Memory-Exhaustion DoS via Unbounded Argon2 Cost in Identity-File Protection — Resolved
+
+**Severity:** Low · **CWE-400** (Uncontrolled Resource Consumption)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9 (1.4.x line) and 1.5.0 (1.5.x line).**
+**Advisory:** [GHSA-783h-8q2f-f762](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-783h-8q2f-f762)
+
+**Summary:** an identity file's password-protection block carries Argon2 cost
+parameters (`memory_cost`, `time_cost`, `parallelism`) read directly from JSON.
+`IdentityKeyProtectionService._derive_key` fed them to Argon2
+(`hash_secret_raw`) *before* the AEAD tag authenticates the private key, with no
+upper bound on `memory_cost`. This is the same class as ADVISORY 2026-05
+(gitlab#128), on the identity-file surface rather than encrypted-data-file
+metadata or the PQC keystore header.
+
+**Impact:** a tampered or attacker-authored identity file declaring a
+gigabyte-scale `memory_cost` OOM-crashes the host when the identity is unlocked,
+before authentication. Exploitability is lower than the data-file/keystore
+vectors: the protection block lives in the user's own local identity store, so
+triggering it requires an attacker to have write access to that store or to
+convince the victim to load a full attacker-authored identity (the `import`
+subcommand imports *public* identities only).
+
+**Fixed in 1.4.9 / 1.5.0:** the Argon2 cost parameters read from an identity
+file are clamped to sane maxima (`memory_cost` ≤ 2 GiB, `time_cost` ≤ 64,
+`parallelism` ≤ 16) before derivation, mirroring the existing recovery-slot
+validation. Legitimate identities use the 64 MB default, far under the cap, so
+no identity file changes behavior.
+
+**Mitigation:** upgrade to 1.4.9 or 1.5.0. Do not import or unlock identity
+files from untrusted sources on an earlier version.
+
+**Disclosure:** found during the internal review that produced ADVISORY 2026-05
+(multi-agent security scan, 2026-07-24, gitlab#129); fixed before any
+third-party disclosure.
+**Credit:** internal security review.
+
+### ADVISORY 2026-05: Pre-Authentication Memory-Exhaustion DoS via Unbounded KDF Cost Parameters — Resolved
+
+**Severity:** Medium · **CWE-400** (Uncontrolled Resource Consumption)
+**Affected versions:** all releases up to and including **1.4.8**. **Fixed in 1.4.9.**
+**Advisory:** [GHSA-7894-5gw8-69hr](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-7894-5gw8-69hr)
+
+**Summary:** the memory-hard KDF cost parameters read from an encrypted file's
+metadata — Argon2 `memory_cost`, scrypt `N`, and balloon `space_cost` — and the
+equivalent parameters in a keystore's plaintext header were passed to the
+key-derivation function with no upper bound, and *before* the file's
+authentication tag was verified. For scrypt the library's own `maxmem` guard was
+computed from the attacker-supplied `N` (`maxmem = 2 * 128 * N * r * p`), so it
+could never reject a hostile cost. The pre-existing decryption cost *estimate*
+was advisory only (it printed a warning and paused two seconds, then proceeded),
+was skipped under `--quiet`/`--no-estimate`, did not cover the keystore path, and
+under-reported scrypt memory as zero.
+
+**Impact:** an attacker who could get a victim to run any key-derivation
+operation on a crafted file — decrypting it, rekeying it, adding/removing a
+recovery slot, asymmetrically decrypting it with `--no-verify`, or loading a
+tampered/delivered keystore — could force a multi-gigabyte to multi-terabyte
+memory allocation, OOM-crashing the process or host. No correct password was
+required — key derivation runs before authentication — so the denial of service
+is triggered by the mere act of processing the file. Especially relevant to any
+automated/unattended context that handles untrusted files.
+
+**Fixed in 1.4.9:** decryption now estimates peak memory from the metadata
+*before* any KDF runs and refuses when it exceeds a hard **8 GiB** safety ceiling
+(four times the largest built-in preset of 2 GiB, so no legitimately written file
+is affected). The refusal is escapable per file — a user may still choose an
+expensive configuration for their own files — via the new `--allow-high-kdf-cost`
+flag or an interactive confirmation, but the guard is **not** suppressed by
+`--quiet`/`--no-estimate`, so unattended operations stay protected. The same
+ceiling is enforced on every key-derivation entry point that consumes untrusted
+metadata — the standard and streaming decrypt path, the envelope rekey
+fast-path, recovery-slot add/remove, asymmetric (`--no-verify`) decrypt, and the
+PQC keystore header — and the scrypt memory estimate (previously reported as
+zero) is corrected so a high-`N` file cannot slip past the ceiling. CPU/time cost
+stays advisory — only memory, which OOM-kills uninterruptibly, is hard-guarded.
+
+**Mitigation:** upgrade to 1.4.9. Before upgrading, do not decrypt files or load
+keystores from untrusted sources unattended; the printed cost estimate gives an
+interactive operator a chance to cancel, but offers no protection to a
+non-interactive/`--quiet` invocation.
+
+**Disclosure:** found during internal review (multi-agent security scan,
+2026-07-24, gitlab#128); fixed before any third-party disclosure.
+### ADVISORY 2026-04: Cleartext Secret Material in Diagnostic and Debug Output — Resolved
+
+**Severity:** Medium · **CWE-532** (Insertion of Sensitive Information into Log File)
+**Affected versions:** all releases up to and including **1.4.7** (per component,
+as far back as the component exists). **Fixed in 1.4.8.**
+**Advisory:** [GHSA-p9g8-wvh4-2jmx](https://github.com/jahlives/openssl_encrypt/security/advisories/GHSA-p9g8-wvh4-2jmx)
+(HSM test-command component).
+
+**Summary:** several diagnostic and debug paths wrote secret or secret-derived
+material to the terminal or logs in cleartext, outside the `debug_secret()`
+redaction chokepoint:
+
+- the `hsm fido2-test` and `hsm onlykey-test` commands printed the full derived
+  **hardware pepper** as hex, unconditionally. An initial fix (2026-07-07)
+  landed in a CLI frontend that is not actually dispatched by the
+  `openssl-encrypt` entry point; the reachable handlers kept printing the
+  pepper until 1.4.8 (gitlab#121);
+- under `--debug`, per-round Argon2/Balloon/Scrypt lines printed `round_salt`
+  as raw hex — for `format_version ≥ 7`, rounds ≥ 1, that value is the first
+  128 bits of the **live derived-key chain**, a key intermediate;
+- the FIDO2 pepper plugin logged the raw **prf/hmac-secret output** (the value
+  the pepper is derived from) at debug level and embedded it in an error
+  message that reaches normal user output;
+- a module self-test printed its (random, throwaway) roundtrip password on
+  failure.
+
+**Impact:** secret material could land in terminal scrollback, `script`/session
+recordings, or CI logs. Mitigating factors: the test-command pepper is derived
+from a **random per-invocation test salt**, so the printed value cannot unlock
+any real file (peppers are salt-bound); the KDF intermediate leak required
+running `--debug` *and* an attacker obtaining the captured output.
+
+**Fixed in 1.4.8:** the test commands report only the pepper length; per-round
+KDF debug values are redacted by default (cleartext requires the explicit
+`--debug --unsafe-show-secrets` opt-in); the plugin renders only structure
+(type/keys) in logs and error messages; regression tests scan the **live** CLI
+paths, the challenge-response plugins, and every prf/hmac-secret sink.
+
+**Mitigation:** upgrade to 1.4.8. If you ran `hsm fido2-test`/`onlykey-test` or
+`--debug` on an earlier version, treat captured terminal output/CI logs as
+sensitive; no re-encryption is required (the leaked pepper values are bound to
+throwaway test salts, and leaked KDF intermediates require the specific debug
+capture).
+
+**Disclosure:** found during internal review (2026-07-06/07 review series and
+the 2026-07-12 gitlab#121 follow-up); fixed before any third-party disclosure.
+**Credit:** internal security review.
+
+### ADVISORY 2026-03: Plugin Signature Verification Gaps (Unverified Package Siblings; Verify/Execute Byte Mismatch) — Resolved
+
+**Severity:** High · **CWE-345** (Insufficient Verification of Data Authenticity) /
+**CWE-347** (Improper Verification of Cryptographic Signature)
+**Affected versions:** 1.4.x releases up to and including **1.4.7** (the plugin
+signature stack evolved across earlier lines; treat any pre-1.4.8 release as
+unfixed). **Fixed in 1.4.8.**
+
+**Summary:** two gaps in plugin signature verification, found in the 2026-07-07
+follow-up review:
+
+1. **Package siblings unverified (H2 [PLUGIN-1]):** for a package plugin, only
+   `__init__.py` was signature/AST/hash-verified — sibling modules it imports
+   (`helper.py`, nested modules, native extensions) executed unchecked. A signed
+   `__init__.py` plus a malicious unsigned sibling passed enforce mode.
+2. **Verify-A / execute-B (M1 [PLUGIN-2]):** the loader verified the signature
+   over one file read while AST-scanning and executing *other* reads, and
+   `exec_module` could run a cached `.pyc` never covered by the signature —
+   CRLF/BOM tricks or a shadowing `.pyc` could diverge verified from executed
+   bytes.
+
+**Impact:** an attacker able to write into a plugin directory could execute
+unverified code despite signature enforcement. (A privileged local attacker is
+outside the general threat model, but the plugin signature feature exists
+precisely to constrain plugin-directory tampering — so gaps in it are treated
+as vulnerabilities in that control.)
+
+**Fixed in 1.4.8:** package plugins are covered by a signed per-package
+`PLUGIN.manifest` (one detached `PLUGIN.manifest.asc`) enumerating **every
+importable module** — source, bytecode, native, recursively — verified against
+the trust anchors plus an exact on-disk tree match, with every module
+hash-pinned and every source sibling AST-scanned; under enforce, a
+tampered/unlisted/native-swapped/impostor-signed sibling is refused. The loader
+now reads a plugin **once** as raw bytes and threads that same buffer through
+the signature gate, the hash pin, and `ast.parse`, executing via
+`compile(raw) + exec` — verified bytes are executed bytes. `plugin sign`
+auto-detects packages and writes the manifest. *Documented residual:* the
+validation-to-import TOCTOU window (a runtime import hook) remains a planned
+follow-on.
+
+**Mitigation:** upgrade to 1.4.8 and re-sign package plugins (`plugin sign`
+writes the per-package manifest). Until then, keep plugin directories
+non-writable to untrusted users (this is required hygiene in any version).
+
+**Disclosure:** found during the internal 2026-07-07 follow-up security review;
+fixed before any third-party disclosure. **Credit:** internal security review.
+
 ### ADVISORY 2026-02: Sequential-XOR Last-Stage Cancellation (KDF Cost Bypass) — Resolved
 
 **Severity:** High · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
@@ -268,6 +996,10 @@ v13.
   append-only), but remain weak until re-encrypted. Check with
   `openssl-encrypt info -i file.enc` (look for `xor_mode: sequential` and
   `format_version` 8/10).
+- **As of 1.4.8**, writing *new* v8/v10 files is refused outright (a
+  library-only escape hatch remains for legacy test fixtures), and `rekey`
+  transparently upgrades an inherited v8/v10 file to a safe format — so simply
+  rekeying such a file also retires the weak derivation.
 
 **Disclosure:** found during internal review of the XOR composition modes; fixed
 before any third-party disclosure. **Credit:** internal security review.
